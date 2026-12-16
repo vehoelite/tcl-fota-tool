@@ -15,16 +15,19 @@ manifest.json records what was pulled.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import shutil
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from . import __version__, fota, manifest as manifest_mod, naming
-from .crypto import decrypt_header
+from . import __version__, fota, manifest as manifest_mod, naming, reporting
+from .crypto import decrypt_header, describe_reply
 from .download import (crc_trusted, fetch_checksums, sha1_file, stream_body,
                        stream_unwrap)
 from .fota import DownloadInfo, FileEntry
@@ -45,6 +48,7 @@ class PartResult:
     error: Optional[str] = None
     collided: bool = False    # another file already claimed this name
     code: Optional[str] = None  # reporting.CODES entry when something failed
+    event: Optional[dict] = None    # reporting.exception_event() when an exception did it (type + errno, no text)
 
 
 @dataclass
@@ -62,7 +66,7 @@ class PullPlan:
     # can map to one file_name), so without this two partitions can resolve to
     # the same destination — and a resumed body append itself onto the other.
     claimed: dict[str, str] = field(default_factory=dict)
-    rejected: set = field(default_factory=set)              # FILE_IDs whose header blob was malformed
+    rejected: dict[str, str] = field(default_factory=dict)  # FILE_ID -> what came instead of its header blob
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def claim(self, name: str, file_id: str) -> tuple[str, bool]:
@@ -83,6 +87,77 @@ class PullPlan:
                    else "%s_%s" % (name, file_id))
             self.claimed[alt] = file_id
             return alt, True
+
+
+def not_firmware(enc: bytes) -> str:
+    """Plain words for an answer that is not a header blob (#20)."""
+    return ("header blob rejected: the answer is not firmware (%s). A VPN, antivirus or network "
+            "filter often causes this; try another network" % describe_reply(enc))
+
+
+# ── disk ────────────────────────────────────────────────────────────────────
+
+def space_needed(plan: PullPlan, files: list[FileEntry], outdir: str) -> int:
+    """Least number of bytes still to be written for `files`, counting what an
+    earlier run already left in outdir. Zip-wrapped images grow when unpacked,
+    so the real need can be higher, never lower."""
+    need = 0
+    for f in files:
+        size = plan.sizes.get(f.file_id, -1)
+        if size <= 0:
+            continue
+        have = 0
+        for p in (plan.names.get(f.file_id), ".%s.part" % f.file_id):
+            try:
+                have = max(have, os.path.getsize(os.path.join(outdir, p))) if p else have
+            except OSError:
+                pass
+        need += max(0, size - have)
+    return need
+
+
+def space_warning(plan: PullPlan, files: list[FileEntry], outdir: str) -> Optional[str]:
+    """A sentence for the user if outdir's disk is too small for `files`, else None."""
+    try:
+        free = shutil.disk_usage(outdir).free
+    except OSError:
+        return None
+    need = space_needed(plan, files, outdir)
+    if need <= free:
+        return None
+    return ("Not enough disk space: this needs at least %.1f GB and %.1f GB is free."
+            % (need / 1e9, free / 1e9))
+
+
+#: Waits for another program (usually antivirus) to let go of a finished file.
+REPLACE_DELAYS = (0.5, 1.0, 2.0, 4.0)
+
+
+def _replace(src: str, dest: str) -> None:
+    """os.replace that waits out a short lock: on Windows an antivirus scanning a
+    just-written image makes the rename fail with PermissionError."""
+    for delay in (*REPLACE_DELAYS, None):
+        try:
+            os.replace(src, dest)
+            return
+        except PermissionError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
+def plain_error(e: BaseException) -> str:
+    """What went wrong with one file, in words the user can act on."""
+    code = getattr(e, "errno", None)
+    if code in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+        return "the disk is full - free some space and pull again; finished files are kept"
+    if isinstance(e, PermissionError):
+        return ("could not write the file - another program has it open or the folder is protected "
+                "(%s)" % (e.strerror or "permission denied"))
+    if fota.is_transient(e):
+        return ("the connection kept failing (%s) - pull again to continue from where it stopped"
+                % type(e).__name__)
+    return str(e) or type(e).__name__
 
 
 # ── naming ──────────────────────────────────────────────────────────────────
@@ -199,7 +274,7 @@ def _resolve_name(plan: PullPlan, f: FileEntry, is_small: bool) -> Optional[str]
         except ValueError:
             # Error reports (macOS): a header that is not whole AES blocks raised out of here and ended the
             # WHOLE pull. It is one bad file: skip it as header_rejected and pull the rest.
-            plan.rejected.add(f.file_id)
+            plan.rejected[f.file_id] = not_firmware(enc)
             return None
         n, e = naming.magic_name(img)
         plan.guessed[f.file_id] = "%s_%s.%s" % (n, f.file_id, e)
@@ -255,7 +330,7 @@ def pull_one(plan: PullPlan, f: FileEntry, outdir: str,
     name = _resolve_name(plan, f, is_small)
     if not name and f.file_id in plan.rejected:
         return PartResult(f.file_id, "?", "skip", code="header_rejected",
-                          error="the server's header blob for this file is malformed - not pulled")
+                          error=plan.rejected[f.file_id] + " - not pulled")
     if not name:
         return PartResult(f.file_id, "?", "skip", error="no name / empty",
                           code="no_name")
@@ -272,8 +347,11 @@ def pull_one(plan: PullPlan, f: FileEntry, outdir: str,
         return _pull_image(plan, f, bs, name, dest, part, collided,
                            on_progress, verify)
     except Exception as e:
+        if os.path.exists(part) and os.path.getsize(part) == 0:
+            _discard(part)
         return PartResult(f.file_id, name, "header" if is_small else "body",
-                          error=str(e), collided=collided, code="pull_error")
+                          error=plain_error(e), collided=collided, code="pull_error",
+                          event=reporting.exception_event(e, "pull_error"))
 
 
 def _sha1(b: bytes) -> str:
@@ -307,10 +385,12 @@ def _pull_image(plan: PullPlan, f: FileEntry, bs: int, name: str, dest: str,
     is_small = bs == 0
     kind = "header" if is_small else "body"
 
-    def fail(msg: str, code: str) -> PartResult:
-        _discard(part)
+    def fail(msg: str, code: str, keep: bool = False,
+             event: Optional[dict] = None) -> PartResult:
+        if not keep:
+            _discard(part)
         return PartResult(f.file_id, name, kind, error=msg, verified=False, code=code,
-                          collided=collided)
+                          collided=collided, event=event)
 
     cs = fetch_checksums(info.encslave, f.rel_url) if (verify and info.encslave) else None
 
@@ -325,8 +405,8 @@ def _pull_image(plan: PullPlan, f: FileEntry, bs: int, name: str, dest: str,
     if len(enc) >= 16:
         try:
             foot = decrypt_header(enc)
-        except ValueError as e:
-            return fail("header blob rejected: %s" % e, "header_rejected")
+        except ValueError:
+            return fail(not_firmware(enc), "header_rejected")
     else:
         foot = b""
     if is_small and not foot:
@@ -336,7 +416,7 @@ def _pull_image(plan: PullPlan, f: FileEntry, bs: int, name: str, dest: str,
             # zero-byte file - it is correct, not a failure.
             with open(part, "wb"):
                 pass
-            os.replace(part, dest)
+            _replace(part, dest)
             return PartResult(f.file_id, name, kind, size=0, path=dest,
                               verified=True, collided=collided)
         return fail("empty header", "empty_header")
@@ -356,13 +436,19 @@ def _pull_image(plan: PullPlan, f: FileEntry, bs: int, name: str, dest: str,
     if is_small:
         with open(part, "wb") as fh:
             fh.write(foot)
-        os.replace(part, dest)
+        _replace(part, dest)
         return PartResult(f.file_id, name, kind, size=len(foot), path=dest,
                           verified=True if checked else None, collided=collided)
 
     head = plan.heads.get(f.file_id)
-    if head is None and info.slave:
+    if not head and info.slave:
         head = fota.body_head(info.slave, f.rel_url, n=NAME_HEAD_BYTES)
+        plan.heads[f.file_id] = head
+    if not head:
+        # The body is not empty, so this is a failed request. Going on would
+        # treat a zip-wrapped partition as a plain one and save the container
+        # under the image's name - with checksums that match.
+        return fail("could not read the start of the file - pull again", "probe_failed", keep=True)
     wrapped = naming.zip_wrapped_image(head) if head else None
 
     if wrapped:
@@ -384,10 +470,12 @@ def _pull_image(plan: PullPlan, f: FileEntry, bs: int, name: str, dest: str,
                     else "unwrap_unknown_length" if "unknown length" in msg
                     else "unwrap_short" if "ended early" in msg
                     else "pull_error")
+            if code == "pull_error":            # network or disk, not the payload
+                return fail(plain_error(e), code, event=reporting.exception_event(e, code))
             return fail(msg, code)
         if cs and cs.body and body_sha != cs.body:
             return fail("body checksum mismatch", "body_checksum_mismatch")
-        os.replace(part, dest)
+        _replace(part, dest)
         # Proven when the footer matched FOOTER and the body is covered either
         # by BODY or by the zip's own CRC-32 over the whole inflated image
         # (stream_unwrap raises on a CRC mismatch).
@@ -416,13 +504,15 @@ def _pull_image(plan: PullPlan, f: FileEntry, bs: int, name: str, dest: str,
 
     got = stream_body(info.slave, f.rel_url, part, on_progress)
     if got != bs:
-        return fail("body is %d bytes, expected %d (download incomplete)" % (got, bs),
-                    "body_short")
+        # Keep a short part: it is named .<FILE_ID>.part, never an image, and the
+        # next pull continues from it. One that is too long is wrong.
+        return fail("the server stopped after %d of %d bytes - pull again to continue" % (got, bs),
+                    "body_short", keep=got < bs)
     if cs and cs.body and sha1_file(part) != cs.body:
         return fail("body checksum mismatch", "body_checksum_mismatch")
     with open(part, "ab") as fh:
         fh.write(foot)
-    os.replace(part, dest)
+    _replace(part, dest)
     ok = checked and bool(cs and cs.body)
     return PartResult(f.file_id, name, kind, size=got + len(foot), path=dest,
                       verified=True if ok else None, collided=collided)

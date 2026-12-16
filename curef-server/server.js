@@ -188,7 +188,7 @@ ANONYMOUS ERROR REPORTS (tcl-fw 4.5.0+, same on/off switch)
 
     code          from a fixed list, e.g. body_checksum_mismatch, cdn_404,
                   unverified, exception
-    exc_type      the error's type name only, e.g. PermissionError (+ errno)
+    exc_type      the error's type name only, e.g. PermissionError (+ errno or HTTP status)
     stack         where in tcl-fw it happened: module:function:line, for
                   tcl-fw's own code only
     versions      tcl-fw, Python (major.minor), PySide, OS family

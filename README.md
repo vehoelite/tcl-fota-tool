@@ -19,6 +19,31 @@ Works on TCL-made Android devices (TCL, REVVL, Alcatel).
 
 ---
 
+## What's new in 4.5.3 — interrupted downloads carry on
+
+* **A dropped connection no longer fails a big file.** Firmware images are up to
+  several GB, and until now a single hiccup partway through ended that file with
+  an error. If TCL's server closed the connection early, the part already
+  downloaded was deleted too. Now tcl-fw picks up where it stopped, as often as
+  needed while data keeps coming. If it still has to give up, it keeps what it
+  has, and the next pull continues from there.
+* **Antivirus, VPN and network filters get in the way less.** Headers and
+  checksums are now requested over HTTPS first. Before, they went over plain
+  HTTP, where a filter can swap in its own page, which then looked like broken
+  firmware (#20). If something other than firmware still arrives, the error
+  shows what it was.
+* **Errors say what to do.** A full disk, a file locked by another program and a
+  bad connection each get their own plain message. tcl-fw also warns before a
+  pull if the disk is clearly too small, and waits briefly when an antivirus is
+  still scanning a finished image.
+* **A zip can't be saved under an image's name.** If the first look at a big file
+  failed, a zip-wrapped partition could be written as the zip itself. That file
+  is now reported instead.
+* **Error reports tell failures apart.** "Pull error" used to cover everything
+  from a full disk to a lost connection. Reports now include the error's type
+  name and number for failed files too, and still never any message text, path or
+  name. If you leave sharing on, this is what shows us what to fix next.
+
 ## What's new in 4.5.2 — four more bugs the community caught
 
 Every fix in this release came from the anonymous error reports. Nobody had to
@@ -273,7 +298,7 @@ A report contains exactly this, and nothing else:
 | field | example | why |
 |---|---|---|
 | `code` | `body_checksum_mismatch`, `cdn_404`, `unverified`, `exception` | what went wrong — a fixed list, never free text |
-| `exc_type`, `errno` | `PermissionError`, `13` | the kind of crash — the type's *name* only |
+| `exc_type`, `errno` | `PermissionError`, `13` | the kind of error — the type's *name* and its number only (for a web error, the HTTP status) |
 | `stack` | `tcl_fw.puller:pull_one:250` | where in tcl-fw — `module:function:line`, tcl-fw's own code only |
 | `tool_version`, `python`, `pyside`, `os` | `4.5.0`, `3.12`, `6.11.2`, `Windows` | which builds are affected (OS *family* only) |
 | `command` | `pull` | which feature |

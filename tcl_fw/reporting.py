@@ -14,7 +14,8 @@ routinely contain file paths, usernames and output folders ("Permission denied:
 built only from:
 
   * a code from the fixed vocabulary in CODES below,
-  * an exception's *type name* and errno (e.g. PermissionError, 13),
+  * an exception's *type name* and errno (e.g. PermissionError, 13), or the
+    HTTP status for an HTTPError - also for a file that failed inside a pull,
   * stack frames inside tcl-fw itself, reduced to  module:function:line,
   * tool / Python / OS-family versions, the command, and the device IDs the
     tool already shares (curef, tv, fw_id, mode).
@@ -34,6 +35,7 @@ import platform
 import sys
 import threading
 import traceback
+import urllib.error
 import urllib.request
 from typing import Iterable, Optional
 
@@ -92,33 +94,46 @@ def frames(tb) -> list[str]:
     return out[-_MAX_FRAMES:]
 
 
-def exception_event(exc: BaseException) -> dict:
+def exception_event(exc: BaseException, code: str = "exception") -> dict:
     """The only things taken from an exception: its type, errno, and tcl-fw
     frames. Never str(exc)."""
-    ev = {"code": "exception", "exc_type": type(exc).__name__[:64], "count": 1}
-    errno = getattr(exc, "errno", None)
+    st = frames(exc.__traceback__)
+    # urllib wraps the real cause ("connection refused") in a bare URLError.
+    reason = getattr(exc, "reason", None)
+    if type(exc) is urllib.error.URLError and isinstance(reason, BaseException):
+        exc = reason
+    ev = {"code": code, "exc_type": type(exc).__name__[:64], "count": 1}
+    errno = exc.code if isinstance(exc, urllib.error.HTTPError) else getattr(exc, "errno", None)
     if isinstance(errno, int):
         ev["errno"] = errno
-    st = frames(exc.__traceback__)
     if st:
         ev["stack"] = st
     return ev
 
 
 def pull_events(results: Iterable) -> list[dict]:
-    """Collapse a pull's PartResults into one event per code, with a count."""
+    """Collapse a pull's PartResults into one event per code, with a count. Files
+    that failed on an exception are counted per exception type: "pull_error" on
+    its own (4.5.0 - 4.5.2) could not tell a full disk from a dropped line."""
     counts: dict[str, int] = {}
+    raised: dict[tuple, dict] = {}
     for r in results:
         code = getattr(r, "code", None)
         if r.error and not code:
             code = "pull_error"
-        if code:
+        ev = getattr(r, "event", None)
+        if ev:
+            seen = raised.setdefault((ev["code"], ev["exc_type"], ev.get("errno")),
+                                     dict(ev, count=0))
+            seen["count"] += 1
+        elif code:
             counts[code] = counts.get(code, 0) + 1
         if not r.error and r.verified is None:
             counts["unverified"] = counts.get("unverified", 0) + 1
         if getattr(r, "collided", False):
             counts["name_collision"] = counts.get("name_collision", 0) + 1
-    return [{"code": c, "count": n} for c, n in sorted(counts.items()) if c in CODES]
+    return ([{"code": c, "count": n} for c, n in sorted(counts.items()) if c in CODES]
+            + sorted(raised.values(), key=lambda e: -e["count"])[:8])
 
 
 def build_payload(command: str, events: list[dict], curef: str = "",

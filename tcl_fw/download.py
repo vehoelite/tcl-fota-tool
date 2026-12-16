@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -18,8 +19,9 @@ import http.client
 import zlib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
+from . import fota
 from .crypto import ENC_ACCOUNT, ENC_PASSWORD
 from .fota import USER_AGENT
 
@@ -57,14 +59,107 @@ def _content_range_total(cr: Optional[str]) -> Optional[int]:
     return None
 
 
+def _remove(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def crc_trusted(entry: dict) -> bool:
     """True when a zip entry's CRC-32 is in its local header (general-purpose
     flag bit 3 clear), so stream_unwrap can check it."""
     return not (entry.get("flags", 0) & 0x08)
 
 
+#: Pauses before continuing an interrupted body. Only attempts in a row that get
+#: nowhere count: a connection that drops every few hundred MB still finishes.
+RESUME_DELAYS = (2.0, 5.0, 10.0, 20.0, 30.0)
+#: An attempt that brought at least this much is progress, not a failure.
+RESUME_PROGRESS = 4 << 20
+_BLOCK = 256 << 10      # what a dropped connection can cost at most
+
+
+class BodyChanged(RuntimeError):
+    """The file on the server is not the one this download started with."""
+
+
+def _range_start(cr: Optional[str]) -> Optional[int]:
+    """The first byte position in a 'Content-Range: bytes 100-199/200' header."""
+    head = (cr or "").replace("bytes", "", 1).strip().split("-", 1)[0]
+    return int(head) if head.isdigit() else None
+
+
+def iter_body(slave: str, rel: str, start: int = 0,
+              timeout: int = 60) -> Iterator[tuple[bytes, int, Optional[int]]]:
+    """Yield (chunk, position, total) for a body from byte `start` on, continuing
+    where it stopped when the connection drops or the server closes early.
+
+    Through 4.5.2 one dropped connection failed the whole multi-GB file. An
+    attempt that gets nowhere switches between HTTP and HTTPS (the CDN serves
+    both). When every attempt in a row gets nowhere, the network error is raised;
+    if the server just keeps closing early, the iterator ends short of `total`
+    and the caller sees a short body.
+
+    Errors while *writing* happen in the caller, so a full disk is never mistaken
+    for a network problem and retried."""
+    pos, total, etag = start, None, None
+    failed, scheme = 0, "http"
+    while True:
+        before, err = pos, None
+        try:
+            headers = {"User-Agent": USER_AGENT}
+            if pos:
+                headers["Range"] = "bytes=%d-" % pos
+            req = urllib.request.Request("%s://%s%s" % (scheme, slave, rel), headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                length = int(r.headers.get("Content-Length", 0) or 0)
+                skip = 0
+                if pos and getattr(r, "status", 200) == 206:
+                    cr = r.headers.get("Content-Range")
+                    if _range_start(cr) not in (None, pos):
+                        raise BodyChanged("the server answered a different range than asked for")
+                    now = _content_range_total(cr) or (pos + length)
+                else:
+                    skip, now = pos, length or None      # Range ignored: drop what we have
+                tag = r.headers.get("ETag")
+                if (total and now and now != total) or (etag and tag and tag != etag):
+                    raise BodyChanged("the file changed on the server during the download")
+                total, etag = total or now, etag or tag
+                while True:
+                    buf = r.read(_BLOCK)
+                    if not buf:
+                        break
+                    if skip:
+                        cut = min(skip, len(buf))
+                        skip -= cut
+                        buf = buf[cut:]
+                        if not buf:
+                            continue
+                    pos += len(buf)
+                    yield buf, pos, total
+        except urllib.error.HTTPError as e:
+            if not fota.is_transient(e):                 # 403 / 404 / 416: asking again cannot help
+                raise
+            err = e
+        except (OSError, http.client.HTTPException) as e:
+            err = e
+        if err is None and (total is None or pos >= total):
+            return
+        if pos - before >= RESUME_PROGRESS:
+            failed = 0
+        else:
+            failed += 1
+            scheme = "https" if scheme == "http" else "http"
+        if failed >= len(RESUME_DELAYS):
+            if err is not None:
+                raise err
+            return
+        time.sleep(RESUME_DELAYS[failed])
+
+
 def stream_unwrap(slave: str, rel: str, dest: str, entry: dict,
-                  on_progress: ProgressCb = None, timeout: int = 120,
+                  on_progress: ProgressCb = None, timeout: int = 60,
                   tail: bytes = b"") -> tuple[int, str, int]:
     """Stream a zip-wrapped payload, inflating its first entry straight to dest.
 
@@ -80,10 +175,10 @@ def stream_unwrap(slave: str, rel: str, dest: str, entry: dict,
     Only the served body bytes are hashed, so the result can be checked against
     checksum.php's BODY. Returns (bytes_written, body_sha1, body_bytes).
 
-    No resume: an inflate stream can't restart mid-way, so a retry starts over.
+    A dropped connection continues at the same byte (iter_body) while the inflater
+    is still in memory. A *later* run cannot: it starts this file over, so whatever
+    a failed run wrote is removed.
     """
-    req = urllib.request.Request("http://%s%s" % (slave, rel),
-                                 headers={"User-Agent": USER_AGENT})
     h = hashlib.sha1()
     dec = zlib.decompressobj(-15) if entry.get("method") == 8 else None
     skip = entry.get("data_offset", 0)          # bytes of zip header to drop
@@ -114,27 +209,24 @@ def stream_unwrap(slave: str, rel: str, dest: str, entry: dict,
                 state["crc"] = zlib.crc32(out, state["crc"])
 
     raw = 0
-    with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
-        total = int(r.headers.get("Content-Length", 0)) or None
-        if on_progress:
-            on_progress(0, total)
-        while True:
-            buf = r.read(1 << 20)
-            if not buf:
-                break
-            h.update(buf)                        # hash the body as served
-            raw += len(buf)
-            feed(buf, f)
-            if on_progress:
-                on_progress(raw, total)
-        if tail:
-            feed(tail, f)
-        if dec:
-            out = dec.flush()
-            if out:
-                f.write(out)
-                state["written"] += len(out)
-                state["crc"] = zlib.crc32(out, state["crc"])
+    try:
+        with open(dest, "wb") as f:
+            for buf, raw, total in iter_body(slave, rel, 0, timeout):
+                h.update(buf)                        # hash the body as served
+                feed(buf, f)
+                if on_progress:
+                    on_progress(raw, total)
+            if tail:
+                feed(tail, f)
+            if dec:
+                out = dec.flush()
+                if out:
+                    f.write(out)
+                    state["written"] += len(out)
+                    state["crc"] = zlib.crc32(out, state["crc"])
+    except Exception:
+        _remove(dest)
+        raise
 
     # A short stream yields a short image. Silently writing a truncated
     # system.img is the dangerous outcome here — someone could flash it — so
@@ -145,10 +237,7 @@ def stream_unwrap(slave: str, rel: str, dest: str, entry: dict,
              # write the zip's central directory into the image. Refuse.
              or (dec is None and remaining is None))
     if short:
-        try:
-            os.remove(dest)
-        except OSError:
-            pass
+        _remove(dest)
         raise IOError(
             "wrapped payload ended early after %d body + %d footer bytes "
             "(the download is incomplete)" % (raw, len(tail)))
@@ -156,60 +245,44 @@ def stream_unwrap(slave: str, rel: str, dest: str, entry: dict,
     # the local header (no data descriptor), it proves every byte we wrote -
     # including for files where checksum.php publishes no BODY hash.
     if crc_trusted(entry) and state["crc"] != entry.get("crc", 0):
-        try:
-            os.remove(dest)
-        except OSError:
-            pass
+        _remove(dest)
         raise IOError("unwrapped image fails the zip's CRC-32 (corrupt download)")
     return state["written"], h.hexdigest(), raw
 
 
 def stream_body(slave: str, rel: str, dest: str,
                 on_progress: ProgressCb = None, resume: bool = True,
-                timeout: int = 120) -> int:
-    """Stream a plaintext body to dest, resuming from a partial file if present.
-    Returns the total bytes on disk. Raises on network error."""
+                timeout: int = 60) -> int:
+    """Stream a plaintext body to dest, continuing a partial file if present and
+    riding out dropped connections (iter_body). Returns the total bytes on disk,
+    which is short of the body if the server kept closing early. Raises on a
+    network error that retrying did not cure; what was downloaded stays on disk
+    so the next pull continues from it."""
     have = os.path.getsize(dest) if (resume and os.path.exists(dest)) else 0
-    headers = {"User-Agent": USER_AGENT}
-    if have:
-        headers["Range"] = "bytes=%d-" % have
-
-    req = urllib.request.Request("http://%s%s" % (slave, rel), headers=headers)
+    got = have
     try:
-        r = urllib.request.urlopen(req, timeout=timeout)
+        with open(dest, "ab" if have else "wb") as f:
+            for buf, pos, total in iter_body(slave, rel, have, timeout):
+                f.write(buf)
+                got = pos
+                if on_progress:
+                    on_progress(got, total or got)
+    except BodyChanged:
+        _remove(dest)                                 # two versions must never be mixed
+        raise
     except urllib.error.HTTPError as e:
         # 416 = our resume offset is at/past EOF: the file is already complete
         # (or, if the local file is longer than the remote, it's corrupt).
         if e.code == 416 and have:
             total = _content_range_total(e.headers.get("Content-Range"))
             if total is not None and have > total:
-                os.remove(dest)                       # over-long → start clean
+                os.remove(dest)                       # over-long -> start clean
                 return stream_body(slave, rel, dest, on_progress,
                                    resume=False, timeout=timeout)
             if on_progress:
                 on_progress(have, total or have)
             return have
         raise
-
-    # If the server ignored our Range (200 not 206), restart from scratch.
-    mode = "ab"
-    if have and getattr(r, "status", 200) != 206:
-        have = 0
-        mode = "wb"
-
-    total = have + int(r.headers.get("Content-Length", 0))
-    got = have
-    with r, open(dest, mode) as f:
-        if on_progress:
-            on_progress(got, total)
-        while True:
-            buf = r.read(1 << 20)
-            if not buf:
-                break
-            f.write(buf)
-            got += len(buf)
-            if on_progress:
-                on_progress(got, total)
     return got
 
 
@@ -259,21 +332,13 @@ def fetch_checksums(encslave: str, rel: str, timeout: int = 30) -> Optional[Part
     """Query checksum.php for a file's authoritative per-part SHA-1s. The
     address must be the JSON map form; a bare path returns an empty <GOTU/>."""
     payload = json.dumps({rel: rel})
-    body = urllib.parse.urlencode(
-        {"account": ENC_ACCOUNT, "password": ENC_PASSWORD, "address": payload}
-    ).encode()
-    conn = http.client.HTTPConnection(encslave, timeout=timeout)
     try:
-        conn.request(
-            "POST", "/checksum.php", body,
-            {"Content-Type": "application/x-www-form-urlencoded",
-             "User-Agent": USER_AGENT, "Content-Length": str(len(body))},
-        )
-        resp = conn.getresponse()
-        if resp.status != 200:
-            return None
-        return parse_checksums(resp.read().decode("utf-8", "replace"), rel)
+        for scheme, status, data in fota.encrypt_slave_replies(
+                encslave, "/checksum.php",
+                {"account": ENC_ACCOUNT, "password": ENC_PASSWORD, "address": payload}, timeout):
+            got = parse_checksums(data.decode("utf-8", "replace"), rel) if status == 200 else None
+            if got:
+                return got
     except Exception:
-        return None
-    finally:
-        conn.close()
+        pass
+    return None

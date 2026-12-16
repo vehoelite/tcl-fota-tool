@@ -239,6 +239,10 @@ def pull(
                           f"{curef}[/] and pass FILE_IDs: --only 664534,664535[/]")
         raise typer.Exit(1)
 
+    low = puller.space_warning(plan, todo, out)
+    if low:
+        console.print(f"[yellow]![/] {low} Files that don't fit will fail; free some space or use --only.\n")
+
     results = []
     progress = Progress(
         SpinnerColumn(), TextColumn("[bold blue]{task.description}"),

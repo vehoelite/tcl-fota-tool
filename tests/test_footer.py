@@ -174,7 +174,8 @@ def test_a_complete_image_on_disk_is_reproven_not_redownloaded(server, tmp_path)
 def test_an_invalid_header_blob_is_refused(server, tmp_path, monkeypatch):
     """An error page or wrong-key blob must not be decrypted and written out."""
     f = server("8", os.urandom(1000), os.urandom(4096), checksums=False)
-    monkeypatch.setattr(fota, "fetch_header", lambda *a, **k: os.urandom(64))
+    # fixed bytes: random ones pass the padding check once in 256 runs
+    monkeypatch.setattr(fota, "fetch_header", lambda *a, **k: b"\x00" * 64)
     r = puller.pull_one(server.plan([f]), f, str(tmp_path))
     assert r.error and "rejected" in r.error
     assert not list(tmp_path.iterdir())
@@ -211,6 +212,9 @@ def _fake_header_server(monkeypatch, status, body):
         def __init__(self, *a, **k):
             pass
 
+        def connect(self):
+            pass
+
         def request(self, *a, **k):
             pass
 
@@ -221,6 +225,7 @@ def _fake_header_server(monkeypatch, status, body):
             pass
 
     monkeypatch.setattr(fota.http.client, "HTTPConnection", Conn)
+    monkeypatch.setattr(fota.http.client, "HTTPSConnection", Conn)
 
 
 @pytest.mark.parametrize("status", [500, 502, 503, 404, 403, 301])

@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from tcl_fw import __version__, devices, fota, reporting, sharing, templates
+from tcl_fw import __version__, devices, fota, puller, reporting, sharing, templates
 from tcl_fw.crypto import key_hex
 from tcl_fw.fota import DownloadInfo, FileEntry
 from tcl_fw.puller import PartResult, PullPlan
@@ -633,6 +633,15 @@ class MainWindow(QMainWindow):
         outdir = self.out_edit.text().strip() or f"pkg_{self._info.curef.replace('/', '_')}"
         self.out_edit.setText(outdir)
         self._last_outdir = os.path.abspath(outdir)
+        try:
+            os.makedirs(outdir, exist_ok=True)
+        except OSError:
+            pass                              # PullWorker explains this one
+        low = puller.space_warning(self._plan, files, outdir)
+        if low and QMessageBox.question(
+                self, "Not enough disk space",
+                low + "\n\nFiles that don't fit will fail. Pull anyway?") != QMessageBox.Yes:
+            return
 
         self.overall.setRange(0, len(files))
         self.overall.setValue(0)

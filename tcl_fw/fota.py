@@ -26,9 +26,9 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Iterator, Optional
 
-from .crypto import ENC_ACCOUNT, ENC_PASSWORD
+from .crypto import ENC_ACCOUNT, ENC_PASSWORD, is_header_blob
 
 SERVER = "master.tctsdc.com"
 USER_AGENT = "com.tcl.fota.system/7.2321.07.14078.141.0 , Android"
@@ -199,6 +199,51 @@ def request_download(curef: str, tv: str, fw_id: str,
     return DownloadInfo(curef, tv, fw_id, slave, encslave, files)
 
 
+#: Encrypt slave -> the scheme that last gave a good answer, so a network that
+#: blocks port 443 costs one short wait, not one per file.
+_good_scheme: dict[str, str] = {}
+_HTTPS_CONNECT_TIMEOUT = 10
+
+
+def encrypt_slave_replies(encslave: str, path: str, form: dict,
+                          timeout: int) -> Iterator[tuple[str, int, bytes]]:
+    """POST `form` to an encrypt slave and yield (scheme, status, body), HTTPS
+    first and plain HTTP only if the caller asks for another answer.
+
+    Plain HTTP to a bare IP address is easy for a filter on the way (antivirus,
+    VPN, mobile carrier) to answer with its own page, which then looks like a
+    broken firmware file (#20). The server's certificate is self-signed and
+    expired, so HTTPS here only keeps filters out; whether the bytes are right is
+    proven by the padding and TCL's checksums. Raises only if neither connects."""
+    body = urllib.parse.urlencode(form).encode()
+    headers = {"Content-Type": "application/x-www-form-urlencoded",
+               "User-Agent": USER_AGENT, "Content-Length": str(len(body))}
+    order = ["https", "http"]
+    if _good_scheme.get(encslave) == "http":
+        order.reverse()
+    answered, last = False, None
+    for scheme in order:
+        conn = (http.client.HTTPSConnection(encslave, timeout=_HTTPS_CONNECT_TIMEOUT, context=_SSL)
+                if scheme == "https" else http.client.HTTPConnection(encslave, timeout=timeout))
+        try:
+            if scheme == "https":
+                conn.connect()
+                if getattr(conn, "sock", None):
+                    conn.sock.settimeout(timeout)
+            conn.request("POST", path, body, headers)
+            resp = conn.getresponse()
+            status, data = resp.status, resp.read()
+        except (OSError, http.client.HTTPException) as e:
+            last = e
+            continue
+        finally:
+            conn.close()
+        answered = True
+        yield scheme, status, data
+    if not answered and last is not None:
+        raise last
+
+
 def fetch_header(encslave: str, rel: str, timeout: int = 120) -> bytes:
     """See _fetch_header_once; a dropped / timed-out connection is retried (GUI crash reports)."""
     return _retry(_fetch_header_once, encslave, rel, timeout)
@@ -206,27 +251,24 @@ def fetch_header(encslave: str, rel: str, timeout: int = 120) -> bytes:
 
 def _fetch_header_once(encslave: str, rel: str, timeout: int = 120) -> bytes:
     """POST encrypt_header.php on an encrypt slave -> the raw encrypted header
-    blob, or b"" if the server answered with anything but 200 (an error page
-    must never reach the decryptor as if it were a blob)."""
-    body = urllib.parse.urlencode(
-        {"account": ENC_ACCOUNT, "password": ENC_PASSWORD, "address": rel}
-    ).encode()
-    conn = http.client.HTTPConnection(encslave, timeout=timeout)
-    try:
-        conn.request(
-            "POST", "/encrypt_header.php", body,
-            {"Content-Type": "application/x-www-form-urlencoded",
-             "User-Agent": USER_AGENT, "Content-Length": str(len(body))},
-        )
-        resp = conn.getresponse()
-        data = resp.read()
+    blob, or b"" if the server answered with an error status (an error page must
+    never reach the decryptor as if it were a blob). A 2xx answer that is not a
+    blob is returned as it is, so the caller can refuse it and say what it was."""
+    other = b""
+    for scheme, status, data in encrypt_slave_replies(
+            encslave, "/encrypt_header.php",
+            {"account": ENC_ACCOUNT, "password": ENC_PASSWORD, "address": rel}, timeout):
         # Any 2xx carries the blob: since ~2026-10-09 the server answers 206
         # (with no Content-Range) for complete, checksum-valid blobs. Accepting
         # only 200 discarded every header for every device. Integrity is
         # enforced downstream (strict PKCS#7 + the FOOTER checksum), not here.
-        return data if 200 <= resp.status < 300 else b""
-    finally:
-        conn.close()
+        if not 200 <= status < 300:
+            continue
+        if is_header_blob(data):
+            _good_scheme[encslave] = scheme
+            return data
+        other = other or data
+    return other
 
 
 #: body_size() result for a file the CDN no longer has (HTTP 404). Distinct from
