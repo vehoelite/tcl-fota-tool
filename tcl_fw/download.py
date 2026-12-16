@@ -96,8 +96,10 @@ def iter_body(slave: str, rel: str, start: int = 0,
     where it stopped when the connection drops or the server closes early.
 
     Through 4.5.2 one dropped connection failed the whole multi-GB file. An
-    attempt that gets nowhere switches between HTTP and HTTPS (the CDN serves
-    both). When every attempt in a row gets nowhere, the network error is raised;
+    attempt that gets nowhere switches between HTTP and HTTPS, in case something
+    on the way blocks one. HTTPS is only ever a bonus: whatever goes wrong there
+    (a CDN host without it, another answer) counts as one failed attempt and can
+    never end a download that plain HTTP would finish. When every attempt in a row gets nowhere, the network error is raised;
     if the server just keeps closing early, the iterator ends short of `total`
     and the caller sees a short body.
 
@@ -138,8 +140,9 @@ def iter_body(slave: str, rel: str, start: int = 0,
                             continue
                     pos += len(buf)
                     yield buf, pos, total
-        except urllib.error.HTTPError as e:
-            if not fota.is_transient(e):                 # 403 / 404 / 416: asking again cannot help
+        except (urllib.error.HTTPError, BodyChanged) as e:
+            # 403 / 404 / 416 or another file: asking again cannot help
+            if scheme == "http" and not fota.is_transient(e):
                 raise
             err = e
         except (OSError, http.client.HTTPException) as e:
@@ -156,6 +159,16 @@ def iter_body(slave: str, rel: str, start: int = 0,
                 raise err
             return
         time.sleep(RESUME_DELAYS[failed])
+
+
+def read_head(slave: str, rel: str, n: int) -> bytes:
+    """The first n bytes of a body, with iter_body's retries."""
+    out = b""
+    for buf, _pos, _total in iter_body(slave, rel):
+        out += buf
+        if len(out) >= n:
+            break
+    return out[:n]
 
 
 def stream_unwrap(slave: str, rel: str, dest: str, entry: dict,

@@ -28,8 +28,8 @@ from typing import Callable, Optional
 
 from . import __version__, fota, manifest as manifest_mod, naming, reporting
 from .crypto import decrypt_header, describe_reply
-from .download import (crc_trusted, fetch_checksums, sha1_file, stream_body,
-                       stream_unwrap)
+from .download import (crc_trusted, fetch_checksums, read_head, sha1_file,
+                       stream_body, stream_unwrap)
 from .fota import DownloadInfo, FileEntry
 
 # How much of a body to fetch for content-naming: enough to un-sparse block 0
@@ -442,13 +442,11 @@ def _pull_image(plan: PullPlan, f: FileEntry, bs: int, name: str, dest: str,
 
     head = plan.heads.get(f.file_id)
     if not head and info.slave:
-        head = fota.body_head(info.slave, f.rel_url, n=NAME_HEAD_BYTES)
-        plan.heads[f.file_id] = head
-    if not head:
-        # The body is not empty, so this is a failed request. Going on would
-        # treat a zip-wrapped partition as a plain one and save the container
-        # under the image's name - with checksums that match.
-        return fail("could not read the start of the file - pull again", "probe_failed", keep=True)
+        # The look taken while naming failed (or was never taken). Guessing
+        # "not wrapped" would save a zip-wrapped partition as the zip itself
+        # under the image's name - with checksums that match. So read it
+        # properly; if the network is down that raises, like the body would.
+        head = plan.heads[f.file_id] = read_head(info.slave, f.rel_url, NAME_HEAD_BYTES)
     wrapped = naming.zip_wrapped_image(head) if head else None
 
     if wrapped:

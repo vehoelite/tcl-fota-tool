@@ -108,13 +108,13 @@ def cdn(monkeypatch):
 
 @pytest.fixture
 def pull(cdn, monkeypatch, tmp_path):
-    def run(body=BODY, foot=FOOT, sums=True, name="system.img"):
+    def run(body=BODY, foot=FOOT, sums=True, name="system.img", head=None):
         monkeypatch.setattr(fota, "fetch_header", lambda *a, **k: encrypt(foot))
         monkeypatch.setattr(puller, "fetch_checksums",
                             lambda *a, **k: PartChecksums(sha1(body), sha1(foot)) if sums else None)
         f = FileEntry("7", "/body/x/7")
         plan = puller.PullPlan(info=DownloadInfo("X-1", "tv", "fw", cdn, "enc.invalid", [f]),
-                               names={"7": name}, sizes={"7": len(body)}, heads={"7": body[:65536]})
+                               names={"7": name}, sizes={"7": len(body)}, heads={"7": body[:65536] if head is None else head})
         return puller.pull_one(plan, f, str(tmp_path))
     return run
 
@@ -213,17 +213,54 @@ def test_a_full_disk_is_not_mistaken_for_the_network(pull, tmp_path, monkeypatch
     assert r.event["exc_type"] == "OSError" and r.event["errno"] == errno.ENOSPC
 
 
-def test_a_failed_look_at_the_file_is_not_taken_for_a_plain_image(cdn, pull, tmp_path, monkeypatch):
-    """With no head, a zip-wrapped system.img would be saved as the zip itself -
-    and pass its checksums."""
-    monkeypatch.setattr(fota, "body_head", lambda *a, **k: b"")
-    monkeypatch.setattr(fota, "fetch_header", lambda *a, **k: encrypt(FOOT))
-    monkeypatch.setattr(puller, "fetch_checksums", lambda *a, **k: PartChecksums(sha1(BODY), sha1(FOOT)))
-    f = FileEntry("7", "/body/x/7")
-    plan = puller.PullPlan(info=DownloadInfo("X", "t", "f", cdn, "e", [f]), names={"7": "system.img"},
-                           sizes={"7": len(BODY)}, heads={"7": b""})
-    r = puller.pull_one(plan, f, str(tmp_path))
-    assert r.code == "probe_failed" and list(tmp_path.iterdir()) == []
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_failed_look_at_the_file_is_taken_again(pull, tmp_path, wrapped):
+    """Naming reads the first bytes once and gets b"" on any error. Taking that
+    for "not wrapped" saved the zip under the image's name, checksums matching;
+    refusing the file would lose plain images that are fine."""
+    image = BODY
+    if wrapped:
+        z = io.BytesIO()
+        with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("system.mbn", b"\x3a\xff\x26\xed" + BODY)
+        image = b"\x3a\xff\x26\xed" + BODY
+        body, foot = z.getvalue()[:-4096], z.getvalue()[-4096:]
+    else:
+        body, foot, image = BODY, FOOT, BODY + FOOT
+    Cdn.data, Cdn.cut = body, [0]                                         # the second look is cut off too
+    r = pull(body=body, foot=foot, head=b"")
+    assert r.error is None and r.verified is True
+    assert (tmp_path / "system.img").read_bytes() == image
+
+
+def test_no_look_at_all_writes_nothing(pull, tmp_path):
+    Cdn.cut = 0
+    r = pull(head=b"")
+    assert r.code == "pull_error" and list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("https", [403, 404, '"other file"', "refused"])
+def test_https_can_never_end_a_download_that_http_would_finish(pull, tmp_path, monkeypatch, https):
+    """Some CDN host may not serve HTTPS, or serve something else there."""
+    plain, asked = download.urllib.request.urlopen, []
+
+    def urlopen(req, *a, **k):
+        asked.append(req.full_url.split(":")[0])
+        if asked[-1] == "http":
+            return plain(req, *a, **k)
+        if https == "refused":
+            raise urllib.error.URLError(ConnectionRefusedError(111, "refused"))
+        if isinstance(https, int):
+            raise urllib.error.HTTPError(req.full_url, https, "no", {}, None)
+        Cdn.etags = [https, '"a"']
+        return plain(req, *a, **k)
+
+    monkeypatch.setattr(download.urllib.request, "urlopen", urlopen)
+    Cdn.how, Cdn.cut, Cdn.etags = "early", [5 * MB, 0], ['"a"']
+    r = pull()
+    assert asked == ["http", "http", "https", "http"]
+    assert r.error is None and r.verified is True
+    assert (tmp_path / "system.img").read_bytes() == BODY + FOOT
 
 
 def test_a_briefly_locked_file_is_renamed_after_all(tmp_path, monkeypatch):
