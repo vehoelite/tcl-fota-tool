@@ -93,6 +93,9 @@ class ServerError(RuntimeError):
 #: The error reports showed request_download returning a non-XML page 41 times, and the GUI dying on a single
 #: connection reset or timeout; one or two quick retries turn most of those into a normal pull.
 RETRY_DELAYS = (2.0, 5.0)
+#: Header blobs get longer: they cannot be continued halfway like a body, and a pull that rides out a 30 s Wi-Fi
+#: drop in its big files must not lose the small ones to it.
+HEADER_RETRY_DELAYS = (2.0, 5.0, 10.0, 20.0)
 
 
 def is_transient(exc: BaseException) -> bool:
@@ -107,8 +110,8 @@ def is_transient(exc: BaseException) -> bool:
                             http.client.HTTPException, ssl.SSLError))
 
 
-def _retry(fn, *args, **kw):
-    for delay in (*RETRY_DELAYS, None):
+def _retry(fn, *args, delays: Optional[tuple] = None, **kw):
+    for delay in (*(RETRY_DELAYS if delays is None else delays), None):
         try:
             return fn(*args, **kw)
         except Exception as e:  # noqa: BLE001 - only transient errors are retried
@@ -202,7 +205,7 @@ def request_download(curef: str, tv: str, fw_id: str,
 #: Encrypt slave -> the scheme that last gave a good answer, so a network that
 #: blocks port 443 costs one short wait, not one per file.
 _good_scheme: dict[str, str] = {}
-_HTTPS_CONNECT_TIMEOUT = 10
+_CONNECT_TIMEOUT = 10
 
 
 def encrypt_slave_replies(encslave: str, path: str, form: dict,
@@ -223,13 +226,12 @@ def encrypt_slave_replies(encslave: str, path: str, form: dict,
         order.reverse()
     answered, last = False, None
     for scheme in order:
-        conn = (http.client.HTTPSConnection(encslave, timeout=_HTTPS_CONNECT_TIMEOUT, context=_SSL)
-                if scheme == "https" else http.client.HTTPConnection(encslave, timeout=timeout))
+        conn = (http.client.HTTPSConnection(encslave, timeout=_CONNECT_TIMEOUT, context=_SSL)
+                if scheme == "https" else http.client.HTTPConnection(encslave, timeout=_CONNECT_TIMEOUT))
         try:
-            if scheme == "https":
-                conn.connect()
-                if getattr(conn, "sock", None):
-                    conn.sock.settimeout(timeout)
+            conn.connect()
+            if getattr(conn, "sock", None):
+                conn.sock.settimeout(timeout)          # connecting is quick; building a blob is not
             conn.request("POST", path, body, headers)
             resp = conn.getresponse()
             status, data = resp.status, resp.read()
@@ -246,7 +248,7 @@ def encrypt_slave_replies(encslave: str, path: str, form: dict,
 
 def fetch_header(encslave: str, rel: str, timeout: int = 120) -> bytes:
     """See _fetch_header_once; a dropped / timed-out connection is retried (GUI crash reports)."""
-    return _retry(_fetch_header_once, encslave, rel, timeout)
+    return _retry(_fetch_header_once, encslave, rel, timeout, delays=HEADER_RETRY_DELAYS)
 
 
 def _fetch_header_once(encslave: str, rel: str, timeout: int = 120) -> bytes:

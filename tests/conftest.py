@@ -16,6 +16,7 @@ def _no_retry_waits(monkeypatch):
     from tcl_fw import fota
 
     monkeypatch.setattr(fota, "RETRY_DELAYS", (0.0, 0.0))
+    monkeypatch.setattr(fota, "HEADER_RETRY_DELAYS", (0.0,) * len(fota.HEADER_RETRY_DELAYS))
     monkeypatch.setattr(fota.random, "uniform", lambda a, b: 0.0)
     from tcl_fw import download, puller
 

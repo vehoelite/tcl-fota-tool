@@ -329,16 +329,22 @@ def parse_checksums(text: str, rel: str) -> Optional[PartChecksums]:
 
 
 def fetch_checksums(encslave: str, rel: str, timeout: int = 30) -> Optional[PartChecksums]:
-    """Query checksum.php for a file's authoritative per-part SHA-1s. The
-    address must be the JSON map form; a bare path returns an empty <GOTU/>."""
-    payload = json.dumps({rel: rel})
+    """Query checksum.php for a file's authoritative per-part SHA-1s, or None if
+    the server has none. The address must be the JSON map form; a bare path
+    returns an empty <GOTU/>. A dropped connection is retried: giving up on the
+    first one left correct images marked "unverified"."""
     try:
-        for scheme, status, data in fota.encrypt_slave_replies(
-                encslave, "/checksum.php",
-                {"account": ENC_ACCOUNT, "password": ENC_PASSWORD, "address": payload}, timeout):
-            got = parse_checksums(data.decode("utf-8", "replace"), rel) if status == 200 else None
-            if got:
-                return got
+        return fota._retry(_fetch_checksums_once, encslave, rel, timeout)
     except Exception:
-        pass
+        return None
+
+
+def _fetch_checksums_once(encslave: str, rel: str, timeout: int) -> Optional[PartChecksums]:
+    payload = json.dumps({rel: rel})
+    for scheme, status, data in fota.encrypt_slave_replies(
+            encslave, "/checksum.php",
+            {"account": ENC_ACCOUNT, "password": ENC_PASSWORD, "address": payload}, timeout):
+        got = parse_checksums(data.decode("utf-8", "replace"), rel) if status == 200 else None
+        if got:
+            return got
     return None

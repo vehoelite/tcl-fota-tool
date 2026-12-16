@@ -10,6 +10,7 @@ The CDN here is a real HTTP server that misbehaves on request.
 
 import errno
 import hashlib
+import http.client
 import http.server
 import io
 import os
@@ -338,6 +339,26 @@ def test_checksums_fall_back_the_same_way(slave):
     answers.update(https=(200, PAGE), http=(200, xml))
     assert download.fetch_checksums("enc", "/x") == PartChecksums("cd", "ab")
     assert asked == ["https", "http"]
+
+
+def test_headers_and_checksums_outlast_a_few_dropped_connections(monkeypatch):
+    """Seen while killing a live pull's connections: the body carried on, its
+    header blob gave up after three tries."""
+    xml = (b"<GOTU><FILE_CHECKSUM_LIST><FILE><ADDRESS>/x</ADDRESS><FOOTER>AB</FOOTER><BODY>CD</BODY>"
+           b"</FILE></FILE_CHECKSUM_LIST></GOTU>")
+    for drops, call, good, want in (
+            (4, lambda: fota.fetch_header("enc", "/x"), (206, encrypt(b"AVB0")), encrypt(b"AVB0")),
+            (2, lambda: download.fetch_checksums("enc", "/x"), (200, xml), PartChecksums("cd", "ab"))):
+        left = [drops]
+
+        def replies(*a, _left=left, _good=good, **k):
+            if _left[0]:
+                _left[0] -= 1
+                raise http.client.IncompleteRead(b"", 5)
+            yield ("https", *_good)
+
+        monkeypatch.setattr(fota, "encrypt_slave_replies", replies)
+        assert call() == want and left == [0]
 
 
 def test_blob_check_agrees_with_the_decryptor():
